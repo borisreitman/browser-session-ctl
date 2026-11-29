@@ -1,0 +1,520 @@
+// Built-in plugin: get around Google Play Console (play.google.com/console).
+//
+//   browser-session-ctl --profile <name> plugin.play-console status
+//   browser-session-ctl --profile <name> plugin.play-console apps
+//   browser-session-ctl --profile <name> plugin.play-console app app.example.android --keep
+//   browser-session-ctl --profile <name> plugin.play-console go license testing
+//   browser-session-ctl --profile <name> plugin.play-console go "Testing > Internal testing"
+//   browser-session-ctl --profile <name> plugin.play-console tab Testers
+//   browser-session-ctl --profile <name> plugin.play-console read
+//
+// Play Console is AngularDart, like Google Ads, so this drives plain DOM events
+// (bsc.fireClick). It navigates only: it clicks console links, tabs and the app
+// switcher, and never presses Save, Create, Delete or any other action button.
+//
+// Two things shape the code:
+//   * bsc.angular.whenStable() never reports stable here, so settle() waits for
+//     the URL, the spinners and the size of the page content instead.
+//   * A covered or minimized window makes the tab "hidden". Chrome then slows
+//     timers (see sleep()) and the console renders tables and some headings
+//     late or not at all, so reads carry a warning.
+
+// Pages that are not in the sidebar: they are tiles on "Manage account".
+// slug -> names accepted by `go`.
+const ACCOUNT_PAGES = {
+  home: ["home", "all apps"],
+  "manage-account": ["manage account"],
+  account: ["account details"],
+  "users-and-permissions": ["users and permissions"],
+  "activity-log": ["activity log"],
+  "manage-email-lists": ["tester groups", "email lists"],
+  notifications: ["email notifications"],
+  orders: ["play apps order management", "order management", "orders", "refunds"],
+  "download-reports/reviews": ["review reports"],
+  "download-reports/statistics": ["statistics reports"],
+  "download-reports/financial": ["financial report downloads"],
+  "android-developer-verification": ["android developer verification"],
+  "app-transfer": ["app transfer"],
+  benchmarksettings: ["benchmark settings", "peer groups"],
+  "manage-game-services": ["game services"],
+  "linked-accounts": ["linked accounts"],
+  "catalog-settings": ["catalog settings"],
+  "alternative-billing": ["alternative billing"],
+  "billing-choice": ["billing choice"],
+  "external-content-links": ["external content links"],
+  "external-offers": ["external offers"],
+  "external-payments": ["external payments"],
+  invoices: ["invoices"],
+  "license-tester": ["license testing", "license testers"],
+  paymentssettings: ["payments settings"],
+  "transaction-tax-rates": ["transaction tax rates"],
+};
+
+const HIDDEN_WARNING =
+  "Chrome reports this tab as hidden (window covered or minimized), so tables and some headings may not have rendered. Bring the window into view and run this again.";
+
+class Plugin {
+  help() {
+    return {
+      namespace: "play-console",
+      note: "Navigation and reading only: clicks console links, tabs and the app switcher, never Save/Create/Delete. The tab must already be signed in to Play Console.",
+      methods: {
+        help: "Show this message.",
+        status: "status — the current page, developer account, app, sidebar section, tabs and any open dialog.",
+        apps: "apps — every app in this developer account: name, package, status, last update.",
+        app: "app <name|package> [--keep] — switch apps. Lands on the app's dashboard; --keep reopens the sidebar section you were in.",
+        menu: "menu [filter] — the sidebar tree as breadcrumb + page slug.",
+        pages: "pages — account-level pages (License testing, Order management, ...) that `go` also accepts.",
+        go: 'go <destination> — open a page by sidebar label, breadcrumb ("Testing > Internal testing"), page slug (tracks/internal-testing) or account page name (license testing). App pages use the app shown in the sidebar.',
+        tab: "tab <name> — select a tab on the current page, e.g. tab Testers.",
+        read: "read — the current page's headings, tabs, tables, links and text.",
+        follow: "follow <text> — open the console link whose label, slug or table row matches <text>, e.g. follow example_product.",
+        back: "back — browser back, then wait for the page.",
+      },
+    };
+  }
+
+  // ---- waiting -------------------------------------------------------------
+
+  // A hidden tab throttles a chain of timers to as little as one per minute.
+  // Scheduling each timer from a message handler restarts the chain, which
+  // keeps the worst case near one second.
+  sleep(ms) {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => setTimeout(resolve, ms);
+      channel.port2.postMessage(0);
+    });
+  }
+
+  // Every command has 30s in the sidecar, so all waits of one call share this.
+  begin() {
+    this.deadline = Date.now() + 25000;
+  }
+
+  async until(fn, ms = 8000) {
+    const end = Math.min(Date.now() + ms, this.deadline);
+    for (;;) {
+      const value = fn();
+      if (value) return value;
+      if (Date.now() >= end) return null;
+      await this.sleep(250);
+    }
+  }
+
+  outlet() {
+    return document.querySelector("page-router-outlet") || document.body;
+  }
+
+  busy() {
+    return [...document.querySelectorAll("material-spinner")].some((s) => bsc.isDisplayed(s));
+  }
+
+  // Wait until there is no spinner and the content stops changing size.
+  async settle(ms = 10000) {
+    let last = -1;
+    let same = 0;
+    const ok = await this.until(() => {
+      const size = this.outlet().textContent.length;
+      same = size === last && !this.busy() ? same + 1 : 0;
+      last = size;
+      return same >= 2;
+    }, ms);
+    return Boolean(ok);
+  }
+
+  // ---- reading the shell ---------------------------------------------------
+
+  // textContent without the icon ligature names ("arrow_right_alt").
+  label(el) {
+    if (!el) return "";
+    const copy = el.cloneNode(true);
+    for (const icon of copy.querySelectorAll("material-icon, console-icon")) icon.remove();
+    return bsc.clean(copy.textContent);
+  }
+
+  parsePath(path = location.pathname) {
+    const m = /^\/console(?:\/u\/\d+)?\/developers\/(\d+)(?:\/app\/(\d+))?\/?(.*)$/.exec(path.split("?")[0]);
+    return m ? { developerId: m[1], appId: m[2] || null, page: m[3] } : null;
+  }
+
+  requireConsole() {
+    if (location.hostname !== "play.google.com" || !this.parsePath()) {
+      throw new Error(`This tab is not a Play Console developer page (${location.href}). Open https://play.google.com/console and sign in first.`);
+    }
+  }
+
+  sidebarApp() {
+    return document.querySelector('[debug-id="app-selector-nav-item-link"]')?.getAttribute("aria-label") || null;
+  }
+
+  entries() {
+    return [...document.querySelectorAll("navigation-item")].map((item) => {
+      const crumbs = [];
+      for (let el = item; el; el = el.parentElement?.closest("navigation-item")) {
+        crumbs.unshift(el.firstElementChild?.getAttribute("aria-label") || "");
+      }
+      const link = item.firstElementChild?.querySelector(":scope > a[href]") || null;
+      const where = link ? this.parsePath(link.getAttribute("href")) : null;
+      return {
+        label: crumbs[crumbs.length - 1],
+        crumb: crumbs.filter(Boolean).join(" > "),
+        page: where?.page || null,
+        appId: where?.appId || null,
+        link,
+      };
+    }).filter((e) => e.label);
+  }
+
+  // The sidebar entry that contains the current page (longest slug prefix).
+  section() {
+    const here = this.parsePath();
+    if (!here) return null;
+    return (
+      this.entries()
+        .filter((e) => e.page && e.appId === here.appId && (here.page === e.page || here.page.startsWith(`${e.page}/`)))
+        .sort((a, b) => b.page.length - a.page.length)[0] || null
+    );
+  }
+
+  tabEls() {
+    return [...this.outlet().querySelectorAll('[role="tab"]')];
+  }
+
+  tabList() {
+    return this.tabEls().map((t) => ({ name: this.label(t), selected: t.getAttribute("aria-selected") === "true" }));
+  }
+
+  // A dialog on top of the page, e.g. a "discard unsaved changes?" prompt. It is
+  // reported and left for a person to answer.
+  openDialog() {
+    const d = [...document.querySelectorAll("material-dialog")].find((x) => bsc.isDisplayed(x) && this.label(x));
+    return d ? this.label(d).slice(0, 300) : null;
+  }
+
+  summary(settled) {
+    const here = this.parsePath();
+    const out = {
+      title: document.title,
+      page: here?.page ?? null,
+      developerId: here?.developerId ?? null,
+      appId: here?.appId ?? null,
+      sidebarApp: this.sidebarApp(),
+      section: this.section()?.crumb || null,
+      tabs: this.tabList(),
+      url: location.pathname + location.search,
+    };
+    const dialog = this.openDialog();
+    if (dialog) out.dialog = dialog;
+    if (settled === false) out.settled = false;
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
+  }
+
+  async status() {
+    this.requireConsole();
+    return this.summary();
+  }
+
+  menu(...parts) {
+    this.requireConsole();
+    const want = bsc.clean(parts.join(" ")).toLowerCase();
+    return this.entries()
+      .filter((e) => !want || e.crumb.toLowerCase().includes(want) || (e.page || "").includes(want))
+      .map((e) => ({ menu: e.crumb, page: e.page }));
+  }
+
+  pages() {
+    return Object.entries(ACCOUNT_PAGES).map(([page, names]) => ({ page, names }));
+  }
+
+  // ---- navigating ----------------------------------------------------------
+
+  resolve(query) {
+    const norm = (s) => bsc.clean(String(s).replace(/\s*>\s*/g, " > ")).toLowerCase();
+    const want = norm(query);
+    const nav = this.entries().filter((e) => e.page);
+    const account = Object.entries(ACCOUNT_PAGES).map(([page, names]) => ({ page, names, crumb: names[0], account: true }));
+    const levels = [
+      nav.filter((e) => e.page === want || norm(e.crumb) === want),
+      account.filter((e) => e.page === want),
+      nav.filter((e) => norm(e.label) === want),
+      account.filter((e) => e.names.includes(want)),
+      nav.filter((e) => norm(e.crumb).endsWith(` > ${want}`)),
+      [...nav, ...account].filter((e) => norm(e.crumb).includes(want) || e.page.includes(want) || e.names?.some((n) => n.includes(want))),
+    ];
+    const hit = levels.find((l) => l.length);
+    if (!hit) throw new Error(`No page matches "${query}". See the menu and pages methods.`);
+    if (hit.length > 1) {
+      throw new Error(`"${query}" matches several pages: ${hit.map((e) => `${e.crumb} [${e.page}]`).join("; ")}`);
+    }
+    return hit[0];
+  }
+
+  // Click a console link and wait for its path.
+  async visit(link) {
+    const path = new URL(link.getAttribute("href"), location.href).pathname;
+    bsc.fireClick(link);
+    const arrived = await this.until(() => location.pathname === path || location.pathname.startsWith(`${path}/`) || this.openDialog());
+    if (!arrived) throw new Error(`Clicked the link to ${path} but the page stayed at ${location.pathname}.`);
+    return this.settle();
+  }
+
+  accountLink(page) {
+    const { developerId } = this.parsePath();
+    return [...document.querySelectorAll("a[href]")].find((a) => {
+      const where = this.parsePath(a.getAttribute("href"));
+      return where && where.developerId === developerId && !where.appId && where.page === page;
+    });
+  }
+
+  async openAccountPage(page) {
+    let link = this.accountLink(page);
+    if (!link) {
+      const manage = this.accountLink("manage-account");
+      if (!manage) throw new Error('No "Manage account" link in the sidebar.');
+      await this.visit(manage);
+      link = await this.until(() => this.accountLink(page), 3000);
+    }
+    if (!link) {
+      // Some tiles sit in a collapsed panel ("Play apps settings").
+      for (const toggle of this.outlet().querySelectorAll('button[aria-expanded="false"][aria-label^="Expand"]')) bsc.fireClick(toggle);
+      link = await this.until(() => this.accountLink(page), 5000);
+    }
+    if (!link) throw new Error(`"Manage account" has no link to ${page}. This account may not have that page.`);
+    return this.visit(link);
+  }
+
+  async goTo(query) {
+    const target = this.resolve(query);
+    return target.account ? this.openAccountPage(target.page) : this.visit(target.link);
+  }
+
+  async go(...parts) {
+    this.requireConsole();
+    this.begin();
+    const query = bsc.clean(parts.join(" "));
+    if (!query) throw new Error("usage: go <destination>");
+    return this.summary(await this.goTo(query));
+  }
+
+  async back() {
+    this.requireConsole();
+    this.begin();
+    const before = location.href;
+    history.back();
+    await this.until(() => location.href !== before, 5000);
+    return this.summary(await this.settle());
+  }
+
+  async tab(...parts) {
+    this.requireConsole();
+    this.begin();
+    const want = bsc.clean(parts.join(" ")).toLowerCase();
+    await this.until(() => this.tabEls().length, 3000);
+    const name = (t) => this.label(t).toLowerCase();
+    const el = this.tabEls().find((t) => name(t) === want) || this.tabEls().find((t) => want && name(t).includes(want));
+    if (!el) throw new Error(`No tab "${want}". Tabs here: ${this.tabList().map((t) => t.name).join(", ") || "none"}`);
+    bsc.fireClick(el);
+    await this.until(() => el.getAttribute("aria-selected") === "true", 5000);
+    return this.summary(await this.settle());
+  }
+
+  // ---- switching apps ------------------------------------------------------
+
+  appRows(scope) {
+    return [...scope.querySelectorAll('tr[debug-id="table-row"]')].map((row) => {
+      const get = (id) => this.label(row.querySelector(`[debug-id="${id}"]`)) || null;
+      return {
+        name: get("app-title"),
+        package: get("app-package-name"),
+        status: get("status-label") || get("app-state-label"),
+        lastUpdated: (get("app-last-updated") || get("app-metadata") || "").replace(/^Last updated /, "") || null,
+        // The switcher has an arrow button; Home has a dashboard link.
+        open: row.querySelector('[debug-id="arrow-button"] button, a[href$="/app-dashboard"]'),
+      };
+    }).filter((r) => r.package);
+  }
+
+  switchDialog() {
+    return [...document.querySelectorAll("material-dialog")].find(
+      (d) => d.querySelector('[debug-id="app-cards-table"]') && bsc.isDisplayed(d)
+    );
+  }
+
+  async openSwitcher() {
+    if (this.switchDialog()) return this.switchDialog();
+    const allApps = () => [...document.querySelectorAll('[debug-id="all-apps-button"]')].find((b) => bsc.isDisplayed(b));
+    if (!allApps()) {
+      const selector = document.querySelector('[debug-id="app-selector-nav-item-link"]');
+      if (!selector) return null;
+      bsc.fireClick(selector);
+    }
+    const button = await this.until(allApps, 3000);
+    if (!button) return null;
+    bsc.fireClick(button);
+    return this.until(() => this.switchDialog() && this.appRows(this.switchDialog()).length && this.switchDialog(), 4000);
+  }
+
+  async closeSwitcher() {
+    const close = this.switchDialog()?.querySelector('[debug-id="close-icon-button"] button');
+    if (!close) return;
+    bsc.fireClick(close);
+    await this.until(() => !this.switchDialog(), 3000);
+  }
+
+  // The "Switch apps" dialog leaves you where you are; Home is the fallback for
+  // when the sidebar has no app selector or the dialog does not open.
+  async appList() {
+    if (this.parsePath().page !== "home") {
+      const dialog = await this.openSwitcher();
+      if (dialog) return { via: "switcher", scope: dialog, rows: this.appRows(dialog) };
+      const home = this.accountLink("home");
+      if (!home) throw new Error("No app switcher and no Home link on this page.");
+      await this.visit(home);
+    }
+    await this.until(() => this.appRows(this.outlet()).length, 8000);
+    return { via: "home", scope: this.outlet(), rows: this.appRows(this.outlet()) };
+  }
+
+  publicApp({ open, ...app }) {
+    return app;
+  }
+
+  async apps() {
+    this.requireConsole();
+    this.begin();
+    const list = await this.appList();
+    const out = { sidebarApp: this.sidebarApp(), count: list.rows.length, apps: list.rows.map((r) => this.publicApp(r)) };
+    if (list.via === "switcher") await this.closeSwitcher();
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
+  }
+
+  matchApps(rows, want) {
+    const levels = [
+      rows.filter((r) => r.package.toLowerCase() === want),
+      rows.filter((r) => r.name?.toLowerCase() === want),
+      rows.filter((r) => r.name?.toLowerCase().includes(want) || r.package.toLowerCase().includes(want)),
+    ];
+    return levels.find((l) => l.length) || [];
+  }
+
+  async app(...parts) {
+    this.requireConsole();
+    this.begin();
+    const keep = parts.includes("--keep");
+    const query = bsc.clean(parts.filter((p) => p !== "--keep").join(" "));
+    if (!query) throw new Error("usage: app <name|package> [--keep]");
+    const want = query.toLowerCase();
+    const previous = keep && this.parsePath().appId ? this.section()?.page : null;
+
+    const list = await this.appList();
+    let matches = this.matchApps(list.rows, want);
+    // A long list may not render every row: ask the list's search box.
+    const search = list.scope.querySelector("console-search-input input");
+    if (!matches.length && search) {
+      bsc.fill(search, query, { typing: true });
+      await this.until(() => this.matchApps(this.appRows(list.scope), want).length, 4000);
+      matches = this.matchApps(this.appRows(list.scope), want);
+    }
+    if (matches.length !== 1) {
+      const seen = (matches.length ? matches : list.rows).map((r) => `${r.name} (${r.package})`).join("; ");
+      if (list.via === "switcher") await this.closeSwitcher();
+      throw new Error(`${matches.length ? "Several apps match" : "No app matches"} "${query}". ${matches.length ? "Matches" : "Apps"}: ${seen}`);
+    }
+
+    const target = matches[0];
+    bsc.fireClick(target.open);
+    const arrived = await this.until(
+      () => !this.switchDialog() && this.parsePath()?.appId && this.sidebarApp() === target.name,
+      8000
+    );
+    if (!arrived) throw new Error(`Chose ${target.package} but the console did not switch to it (now at ${location.pathname}).`);
+    let settled = await this.settle(6000);
+
+    // The dashboard prints the package name: check it is the one asked for.
+    const shown = this.label(this.outlet().querySelector('[debug-id="app-package-name"]'));
+    if (shown && shown !== target.package) throw new Error(`Expected ${target.package} but the page shows ${shown}.`);
+
+    let note;
+    if (previous && previous !== "app-dashboard") {
+      const entry = this.entries().find((e) => e.page === previous && e.appId === this.parsePath().appId);
+      if (entry) settled = await this.visit(entry.link);
+      else note = `This app's sidebar has no ${previous} page, so it stays on the dashboard.`;
+    }
+    return { app: this.publicApp(target), ...(note ? { note } : {}), ...this.summary(settled) };
+  }
+
+  // ---- reading -------------------------------------------------------------
+
+  tables() {
+    return [...this.outlet().querySelectorAll('[role="grid"], table')].map((table) => {
+      const columns = [...table.querySelectorAll('[role="columnheader"], th')].map((c) => this.label(c));
+      const rows = [...table.querySelectorAll('[role="row"], tr')]
+        .filter((r) => !r.querySelector('[role="columnheader"], th'))
+        .map((r) => [...r.children].map((c) => this.label(c)))
+        .filter((cells) => cells.some(Boolean) && cells.join() !== columns.join());
+      return { columns, rows: rows.slice(0, 100) };
+    }).filter((t) => t.columns.length || t.rows.length);
+  }
+
+  consoleLinks() {
+    return [...this.outlet().querySelectorAll("a[href]")]
+      .map((a) => {
+        const where = this.parsePath(a.getAttribute("href"));
+        if (!where) return null;
+        // An arrow link has no words of its own: describe it by its row.
+        const own = this.label(a) || a.getAttribute("aria-label") || "";
+        const row = this.label(a.closest('tr, [role="row"]'));
+        return { text: own || row.slice(0, 120), row, page: where.page, el: a };
+      })
+      .filter(Boolean);
+  }
+
+  async read() {
+    this.requireConsole();
+    this.begin();
+    const settled = await this.settle(8000);
+    const headings = [...this.outlet().querySelectorAll('[debug-id="header-text"]')].map((h) => this.label(h)).filter(Boolean);
+    return {
+      ...this.summary(settled),
+      headings,
+      tables: this.tables(),
+      links: this.consoleLinks().map(({ text, page }) => ({ text, page })),
+      text: this.pageText().slice(0, 5000),
+    };
+  }
+
+  // The visible text, minus the lines that are only an icon's ligature name.
+  pageText() {
+    const icons = new Set([...this.outlet().querySelectorAll("material-icon")].map((i) => bsc.clean(i.textContent)));
+    return this.outlet()
+      .innerText.split("\n")
+      .filter((line) => line.trim() && !icons.has(line.trim()))
+      .join("\n");
+  }
+
+  async follow(...parts) {
+    this.requireConsole();
+    this.begin();
+    const want = bsc.clean(parts.join(" ")).toLowerCase();
+    if (!want) throw new Error("usage: follow <text>");
+    const find = () => {
+      const links = this.consoleLinks();
+      const levels = [
+        links.filter((l) => l.text.toLowerCase() === want || l.page === want || l.page.split("/").pop() === want),
+        links.filter((l) => l.text.toLowerCase().includes(want) || l.row.toLowerCase().includes(want) || l.page.toLowerCase().includes(want)),
+      ];
+      const hit = levels.find((l) => l.length);
+      return hit ? [...new Map(hit.map((l) => [l.el.getAttribute("href"), l])).values()] : null;
+    };
+    const hit = await this.until(find, 5000);
+    if (!hit) {
+      const hidden = document.visibilityState === "hidden" ? ` ${HIDDEN_WARNING}` : "";
+      throw new Error(`No console link matches "${want}" on this page. Run read to list them.${hidden}`);
+    }
+    if (hit.length > 1) throw new Error(`"${want}" matches several links: ${hit.map((l) => `${l.text} [${l.page}]`).join("; ")}`);
+    return this.summary(await this.visit(hit[0].el));
+  }
+}
