@@ -10,7 +10,7 @@ This makes it well suited to pairing with an AI coding agent — Claude Code, Cu
 you / agent  --HTTP-->  sidecar :8765  --WebSocket-->  Chrome extension  -->  any http(s) tab
 ```
 
-The extension asks for access to all websites because the agent has to work on arbitrary pages. It only accepts commands from `127.0.0.1`.
+The extension asks for access to all websites because the agent has to work on arbitrary pages. It only accepts commands from `127.0.0.1`, and the sidecar refuses requests that come from a web page: send `/command` as `application/json`, without an `Origin` header. Only a `chrome-extension://` origin may connect to `/extension`.
 
 ## License
 

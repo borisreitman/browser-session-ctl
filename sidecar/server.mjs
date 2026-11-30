@@ -109,6 +109,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/command") {
+    // Commands come from local programs. A web page can reach this port too, but
+    // its browser names it in Origin and, without a CORS preflight (never granted
+    // here), cannot send a JSON content type. Refuse both signs.
+    if (req.headers.origin || !/^application\/json\b/i.test(req.headers["content-type"] || "")) {
+      json(res, 403, { ok: false, error: "Send commands from a local program, as application/json" });
+      return;
+    }
     try {
       const body = await readBody(req);
       if (!body.method) {
@@ -137,6 +144,13 @@ const wss = new WebSocketServer({ server, path: "/extension" });
 wss.on("connection", (socket, req) => {
   const host = req.socket.remoteAddress;
   if (host !== "127.0.0.1" && host !== "::1" && host !== "::ffff:127.0.0.1") {
+    socket.close();
+    return;
+  }
+  // A web page on this machine can open this socket too, and pose as a profile to
+  // receive its commands. Its browser names it in Origin; only extensions get in.
+  if (!String(req.headers.origin || "").startsWith("chrome-extension://")) {
+    console.log(`Refused a connection from ${req.headers.origin || "a client with no Origin"}`);
     socket.close();
     return;
   }
