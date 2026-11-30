@@ -1,6 +1,6 @@
 # Google Play Console
 
-`plugins/play-console.js` gets around **play.google.com/console**: switch apps, open any sidebar or account page, select tabs and read what is there. It also prepares a release, up to the preview step. It never confirms a rollout, publishes, discards or deletes.
+`plugins/play-console.js` gets around **play.google.com/console**: switch apps, open any sidebar or account page, select tabs and read what is there. It also prepares a release and, as a separate step, publishes it. The only dialog it answers is the confirmation for publishing, and it never discards or deletes.
 
 The tab must already be signed in to Play Console.
 
@@ -44,6 +44,8 @@ browser-session-ctl --profile <name> plugin.play-console name "<release name>"  
 browser-session-ctl --profile <name> plugin.play-console notes "@file:$PWD/notes.txt"   # optional
 browser-session-ctl --profile <name> plugin.play-console next                     # preview, errors, warnings
 browser-session-ctl --profile <name> plugin.play-console stats                    # the preview as data
+# a person reviews the stats, then:
+browser-session-ctl --profile <name> plugin.play-console publish <version code>   # releases it
 ```
 
 | Method | What it presses or changes |
@@ -55,12 +57,13 @@ browser-session-ctl --profile <name> plugin.play-console stats                  
 | `stats` | opens the collapsed messages, then reports the preview step |
 | `next` | **Next**, once nothing is uploading, a bundle is listed and the button is enabled |
 | `save` | **Save as draft** |
+| `publish` | **Save and publish**, and the same button in the confirmation that follows, which releases it |
 
 - `upload` needs an absolute path and **Allow access to file URLs** on the extension's Details page. It uses the same call as `browser-session-ctl upload`.
 - A version code that has been uploaded cannot be used again, even if the draft is discarded.
 - Uploading and processing can take longer than a command may run. `upload` returns once it has started. `next` waits a few seconds, then returns `waiting: true` if the upload is still running: run it again. Do not leave the page while the file is being sent.
 - The release name is filled in by the console once the bundle is processed.
-- `next` stops at **Preview and confirm** and returns that page's text, errors and warnings included. The button that publishes is left to a person.
+- `next` stops at **Preview and confirm** and returns that page's text, errors and warnings included. Nothing publishes until `publish` is run.
 
 ### Release stats
 
@@ -76,6 +79,17 @@ On **Preview and confirm**, `stats` returns:
 | `publishButton` | its label and whether it is enabled; it is not pressed |
 
 "Last release" and "previous release" are the console's own comparison on this page. A change is quoted without a sign, since the page marks direction, if at all, with an icon.
+
+### Publishing
+
+`publish <version code>` is the approval step, meant to be run only after a person has read `stats`. It reads the page again and refuses if:
+
+- the new bundles' version codes are not exactly the ones given;
+- the page shows an error, or a dialog is open;
+- the tab is hidden or still loading;
+- the button is disabled or is not labelled **Save and publish**.
+
+Warnings do not stop it. The console then asks **Publish change on Google Play?**, and `publish` presses **Save and publish** there too. If that confirmation is already open, it carries on from it. Any other dialog is reported and left to be answered in the browser. `published` is true only when the console left the preview and no dialog is open; check the track page afterwards.
 
 ## Hidden tabs
 

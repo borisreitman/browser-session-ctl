@@ -1,5 +1,5 @@
-// Built-in plugin: get around Google Play Console (play.google.com/console)
-// and prepare a draft release.
+// Built-in plugin: get around Google Play Console (play.google.com/console),
+// prepare a release and, on request, publish it.
 //
 //   browser-session-ctl --profile <name> plugin.play-console status
 //   browser-session-ctl --profile <name> plugin.play-console apps
@@ -13,6 +13,7 @@
 //   browser-session-ctl --profile <name> plugin.play-console release
 //   browser-session-ctl --profile <name> plugin.play-console next
 //   browser-session-ctl --profile <name> plugin.play-console stats
+//   browser-session-ctl --profile <name> plugin.play-console publish <version code>
 //   browser-session-ctl --profile <name> plugin.play-console save
 //
 // Play Console is AngularDart, like Google Ads, so this drives plain DOM events
@@ -20,7 +21,9 @@
 // switcher. It changes things only on a release: `prepare` presses "Create new
 // release" (or "Edit release"), `upload`, `name` and `notes` fill the form,
 // `save` presses "Save as draft" and `next` presses "Next" to reach the preview.
-// It never confirms a rollout, publishes, discards or deletes.
+// Only `publish`, run on its own with the version code that was reviewed, presses
+// "Save and publish", there and in the confirmation that follows. No other dialog
+// is answered, and nothing discards or deletes.
 //
 // Two things shape the code:
 //   * bsc.angular.whenStable() never reports stable here, so settle() waits for
@@ -67,7 +70,7 @@ class Plugin {
   help() {
     return {
       namespace: "play-console",
-      note: "Navigates, reads and prepares draft releases. Only prepare, upload, name, notes, next and save change anything; it never confirms a rollout, publishes, discards or deletes. The tab must already be signed in to Play Console.",
+      note: "Navigates, reads, prepares releases and publishes them. Only prepare, upload, name, notes, next, save and publish change anything. publish releases to testers or users: run it only when a person has approved the stats. The only dialog answered is publish's own confirmation; nothing discards or deletes. The tab must already be signed in to Play Console.",
       methods: {
         help: "Show this message.",
         status: "status — the current page, developer account, app, sidebar section, tabs and any open dialog.",
@@ -87,6 +90,7 @@ class Plugin {
         notes: "notes <text|@file:path> — set the release notes. Text without language tags such as <en-US> goes in <en-US>.",
         next: 'next — once the upload has finished and the bundle is listed, press "Next" and read the "Preview and confirm" step. While the upload is running it returns waiting: true; run it again. Stops there.',
         stats: "stats — on Preview and confirm: new and left-out bundles, supported devices by form factor, download size and time, errors and warnings, release notes. Reads only, apart from opening the collapsed messages.",
+        publish: 'publish <version code> — approve the release on Preview and confirm: presses "Save and publish", which releases it. Refused unless the code matches the new bundle and the page shows no errors. Also accepts the "Publish change on Google Play?" confirmation; any other dialog is left for a person.',
         save: 'save — press "Save as draft". Does not send the release to testers or users.',
       },
     };
@@ -777,5 +781,77 @@ class Plugin {
     if (dialog) out.dialog = dialog;
     if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
     return out;
+  }
+
+  // ---- publishing ----------------------------------------------------------
+
+  // The console's own "are you sure" for publishing. No other dialog is answered.
+  confirmDialog() {
+    return [...document.querySelectorAll("material-dialog")].find(
+      (d) => bsc.isDisplayed(d) && /^Publish changes? on Google Play\?/.test(this.label(d))
+    );
+  }
+
+  // Releasing cannot be taken back, so this takes the version codes a person
+  // reviewed and refuses unless the page, read again now, still agrees.
+  async publish(...codes) {
+    this.requireConsole();
+    if (!codes.length || !codes.every((c) => /^\d+$/.test(c))) {
+      throw new Error("usage: publish <version code> (the new bundle's, as stats shows it; list each if there are several)");
+    }
+    const seen = await this.stats();
+    const refuse = (why) => {
+      throw new Error(`Not publishing: ${why}`);
+    };
+    if (seen.warning) refuse(seen.warning);
+    if (seen.settled === false) refuse("the page is still loading. Run stats again.");
+    // A confirmation left open by an earlier try is picked up where it stopped.
+    if (seen.dialog && !this.confirmDialog()) refuse(`a dialog is open: ${seen.dialog}`);
+
+    // "50 (1.1.0)" -> "50"
+    const found = seen.newBundles.map((b) => /^\d+/.exec(b.Version || "")?.[0]);
+    const same = found.length && found.length === codes.length && found.every((c) => codes.includes(c));
+    if (!same) refuse(`the new bundles here are ${found.join(", ") || "none"}, not ${codes.join(", ")}.`);
+
+    const errors = seen.messages.filter((m) => /error/i.test(m.level));
+    const errorBox = this.part("errors-expandable");
+    if (errors.length || (errorBox && bsc.isDisplayed(errorBox))) {
+      refuse(`the page reports errors. ${errors.map((m) => m.message).join(" ")}`.trim());
+    }
+
+    const button = this.part("main-button");
+    const label = this.label(button);
+    if (label !== "Save and publish") refuse(`expected a "Save and publish" button, found ${label ? `"${label}"` : "none"}.`);
+    if (!this.enabled(button)) refuse('"Save and publish" is disabled.');
+
+    const preview = location.pathname;
+    const moved = () => location.pathname !== preview;
+    if (!this.confirmDialog()) {
+      bsc.fireClick(button);
+      await this.until(() => moved() || this.openDialog(), 8000);
+    }
+    const confirmation = this.confirmDialog();
+    if (confirmation) {
+      const yes = [...confirmation.querySelectorAll("button")].filter(
+        (b) => bsc.isDisplayed(b) && this.label(b) === label && this.enabled(b)
+      );
+      if (yes.length === 1) {
+        bsc.fireClick(yes[0]);
+        await this.until(() => !this.confirmDialog() && (moved() || this.openDialog()), 10000);
+      }
+    }
+    const settled = await this.settle(5000);
+    const dialog = this.openDialog();
+    const left = moved();
+    return {
+      pressed: label,
+      versionCodes: found,
+      // True when the console moved on from the preview and no dialog is open.
+      published: left && !dialog,
+      ...(dialog ? { note: "A dialog is open. Read it and answer it in the browser." } : {}),
+      ...(!left && !dialog ? { note: "The page did not change. Check it in the browser before trying again." } : {}),
+      ...this.summary(settled),
+      text: this.pageText().slice(0, 2000),
+    };
   }
 }
