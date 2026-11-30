@@ -1,6 +1,6 @@
 # Google Play Console
 
-`plugins/play-console.js` gets around **play.google.com/console**: switch apps, open any sidebar or account page, select tabs and read what is there. It navigates only. It clicks console links, tabs and the app switcher, and never presses Save, Create, Delete or any other action button.
+`plugins/play-console.js` gets around **play.google.com/console**: switch apps, open any sidebar or account page, select tabs and read what is there. It also prepares a release, up to the preview step. It never confirms a rollout, publishes, discards or deletes.
 
 The tab must already be signed in to Play Console.
 
@@ -32,6 +32,33 @@ To start from a tab that is not on the console, use `open https://play.google.co
 `go` accepts a sidebar label (`Internal testing`), a breadcrumb or its end (`Testing > Internal testing`), a page slug (`tracks/internal-testing`) or an account page name (`license testing`, `order management`, `tester groups`). A name that matches several pages (`Overview`) is refused with the candidates listed.
 
 App pages belong to the app shown in the sidebar, also when you are on an account page.
+
+## Preparing a release
+
+```bash
+browser-session-ctl --profile <name> plugin.play-console go internal testing
+browser-session-ctl --profile <name> plugin.play-console prepare
+browser-session-ctl --profile <name> plugin.play-console upload "$PWD/app-release.aab"
+browser-session-ctl --profile <name> plugin.play-console release                  # until busy is false
+browser-session-ctl --profile <name> plugin.play-console name "<release name>"    # optional
+browser-session-ctl --profile <name> plugin.play-console notes "@file:$PWD/notes.txt"   # optional
+browser-session-ctl --profile <name> plugin.play-console next                     # preview, errors, warnings
+```
+
+| Method | What it presses or changes |
+| --- | --- |
+| `prepare` | **Create new release**, which starts a draft, or **Edit release** for a saved one |
+| `upload` | gives the file to the form's app bundle input; the console starts sending it at once |
+| `name`, `notes` | the release name and release notes fields |
+| `release` | nothing: reports bundles, upload progress, fields and buttons |
+| `next` | **Next**, once nothing is uploading, a bundle is listed and the button is enabled |
+| `save` | **Save as draft** |
+
+- `upload` needs an absolute path and **Allow access to file URLs** on the extension's Details page. It uses the same call as `browser-session-ctl upload`.
+- A version code that has been uploaded cannot be used again, even if the draft is discarded.
+- Uploading and processing can take longer than a command may run. `upload` returns once it has started. `next` waits a few seconds, then returns `waiting: true` if the upload is still running: run it again. Do not leave the page while the file is being sent.
+- The release name is filled in by the console once the bundle is processed.
+- `next` stops at **Preview and confirm** and returns that page's text, errors and warnings included. The button that publishes is left to a person.
 
 ## Hidden tabs
 

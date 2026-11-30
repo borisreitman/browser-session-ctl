@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { writeFile, readFile, readdir, mkdir, unlink } from "node:fs/promises";
+import { writeFile, readFile, readdir, mkdir, unlink, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { origin, profileFromEnv } from "./config.mjs";
 
 // This repo's plugins/ dir — never shipped with the extension, only ever
@@ -39,6 +39,7 @@ Usage:
   browser-session-ctl press <key>
   browser-session-ctl scroll [up|down]
   browser-session-ctl scroll-trusted [up|down|left|right] [amount] [--selector CSS | --ref eN | --name TEXT] [--step N] [--delay MS]
+  browser-session-ctl upload <ref | --selector CSS> <file...>
   browser-session-ctl screenshot [path]
   browser-session-ctl console [--level error,warn,...] [--grep TEXT|/regex/] [--since SEQ] [--limit N] [--wait MS] [--clear] [--text]
   browser-session-ctl images [--selector CSS] [--min-size N] [--index I,J] [--scroll] [--save DIR] [--prefix NAME]
@@ -88,6 +89,11 @@ centre of --selector/--ref/--name (default: the viewport), by [amount] px (defau
 600) in --step px notches, and reports the scroller's position before and after
 (\`moved\`; a chat-style pane can have a negative scrollTop, where up is more
 negative). Briefly attaches the debugger, like type-trusted.
+
+upload puts local files into an <input type="file">, found by snapshot ref or by
+--selector (it must match one element, which may be hidden). Chrome reads the files
+itself through the DevTools Protocol, so the extension needs "Allow access to file
+URLs" on its Details page. The page may start sending the files at once.
 
 type-trusted types via the Chrome DevTools Protocol (real key events, not
 page-script dispatchEvent), for fields that ignore synthetic input from
@@ -534,6 +540,27 @@ async function main(argv) {
         await command("page.scroll", withTab({ direction: rest[0] || "down" }, tabId))
       );
       return;
+    case "upload": {
+      const args = [...rest];
+      const p = {};
+      const at = args.indexOf("--selector");
+      if (at >= 0) {
+        p.selector = args[at + 1];
+        args.splice(at, 2);
+      } else if (/^e\d+$/i.test(args[0] || "")) {
+        p.ref = args.shift();
+      }
+      if ((!p.selector && !p.ref) || !args.length) {
+        throw new Error("usage: upload <ref | --selector CSS> <file...>");
+      }
+      p.files = args.map((f) => resolvePath(f));
+      for (const file of p.files) {
+        const info = await stat(file).catch(() => null);
+        if (!info?.isFile()) throw new Error(`upload: no such file: ${file}`);
+      }
+      printResult(await command("page.setFiles", withTab(p, tabId)));
+      return;
+    }
     case "screenshot": {
       const result = await command("page.screenshot", withTab({}, tabId));
       const path = rest[0] || `screenshot-${Date.now()}.png`;

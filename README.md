@@ -131,6 +131,7 @@ browser-session-ctl options e9
 browser-session-ctl type e2 hello@example.com
 browser-session-ctl press Enter
 browser-session-ctl text
+browser-session-ctl upload e12 "$PWD/photo.jpg"
 browser-session-ctl screenshot /tmp/page.png
 browser-session-ctl console --text
 ```
@@ -164,6 +165,17 @@ browser-session-ctl scroll-trusted right 400 --ref e12 --step 80
 ```
 
 `moved` is the change in the scroller's `scrollTop` (`scrollLeft` for left/right), and `grew` is how much its `scrollHeight` increased, a handy "did it load more?" signal. A chat-style pane can have a negative `scrollTop` (0 is the newest end), so up is more negative there. Needs the tab visible, like all input commands.
+
+`upload` puts local files into a file input, which neither a page script nor `click` can do. Give a snapshot ref, or `--selector` matching exactly one input (it may be hidden):
+
+```bash
+browser-session-ctl upload e12 "$PWD/photo.jpg"
+browser-session-ctl upload --selector 'input[type=file]' "$PWD/a.pdf" "$PWD/b.pdf"
+```
+
+The global wrapper runs from this repo's folder, so a relative path is looked up there: give absolute paths.
+
+Chrome reads the files itself through the DevTools Protocol, so this attaches `chrome.debugger` for the call, like `type-trusted`, and needs **Allow access to file URLs** on the extension's Details page. A page may start sending the files as soon as they are chosen. Plugins call `bsc.setFiles({ selector, files })` with absolute paths.
 
 `open [url]` creates a new tab and prints its `id` right away, so you can target it with `--tab <id>` on the very next command without first running `tabs` to look it up. Add `--background` to open it without switching focus. If the currently active tab is blank (`about:blank` or a fresh new-tab page), it reuses that tab instead of opening another one. By default it also turns `annotate` on for the page it opens — see `config annotate-new-tabs` below to change that.
 
@@ -269,7 +281,7 @@ This repo ships these in `plugins/` (auto runtime-loaded on first use, inject-lo
 - **linkedin** — search LinkedIn people (name, degree, headline, location, mutual connections), and select a Page you administer to draft a post as it. Never publishes. Writeup: [doc/linkedin.md](doc/linkedin.md).
 - **upwork** — search Upwork freelancers (keywords, hourly rate, badge, country) and read the result tiles. Read-only. Writeup: [doc/upwork.md](doc/upwork.md).
 - **dollar** — dollar.com helpers: dismiss the email opt-in popup, read Locations search results. Writeup: [doc/dollar.md](doc/dollar.md).
-- **play-console** — get around Google Play Console: switch apps, open sidebar and account pages, select tabs, read the page. Navigation only. Writeup: [doc/play-console.md](doc/play-console.md).
+- **play-console** — get around Google Play Console: switch apps, open sidebar and account pages, select tabs, read the page, and prepare a release: upload an app bundle and go on to the preview. Never publishes. Writeup: [doc/play-console.md](doc/play-console.md).
 - **google-play** — the buyer's side of Google Play: the signed-in account and the order history with order ids, prices and refunded state. Read-only. Writeup: [doc/google-play.md](doc/google-play.md).
 - **jewishgen** — fill and submit JewishGen Global Search (surname, given name, town, region, match type) and read the partner links; record rows need a signed-in account. Read-only. Writeup: [doc/jewishgen.md](doc/jewishgen.md).
 - **upwork-messages** — read and search Upwork Messages: list rooms, load a whole conversation (older history included), export every room, and find text across them. Read-only. Writeup: [doc/upwork-messages.md](doc/upwork-messages.md).

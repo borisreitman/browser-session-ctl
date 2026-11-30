@@ -536,6 +536,47 @@ async function useReact(tab, params) {
 
 const refSelector = (ref) => `[data-ba-ref="${String(ref).replace(/"/g, "")}"]`;
 
+// Put local files into an <input type="file">. A page script cannot do that, and
+// the file chooser cannot be driven, so Chrome is asked to through the DevTools
+// Protocol: it reads the files from disk and fires input/change itself. Like
+// typeTrusted it attaches chrome.debugger for the call and detaches right after.
+async function setFiles(tab, params) {
+  const files = [].concat(params.files ?? []).map(String);
+  if (!files.length) throw new Error("files is required");
+  const relative = files.find((f) => !/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(f));
+  if (relative !== undefined) throw new Error(`File paths must be absolute (got "${relative}")`);
+  const selector = params.ref ? refSelector(params.ref) : params.selector;
+  if (!selector) throw new Error("ref or selector is required");
+  if (!(await chrome.extension.isAllowedFileSchemeAccess())) {
+    throw new Error(
+      'Uploading needs "Allow access to file URLs": chrome://extensions -> browser-session-ctl -> Details.'
+    );
+  }
+
+  const debuggee = { tabId: tab.id };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(debuggee, "1.3");
+    attached = true;
+    const send = (method, args) => chrome.debugger.sendCommand(debuggee, method, args);
+    const { root } = await send("DOM.getDocument", { depth: 0 });
+    const { nodeIds } = await send("DOM.querySelectorAll", { nodeId: root.nodeId, selector });
+    if (nodeIds.length !== 1) {
+      throw new Error(`"${selector}" matches ${nodeIds.length} elements; it must match exactly one file input`);
+    }
+    await send("DOM.setFileInputFiles", { files, nodeId: nodeIds[0] });
+  } finally {
+    if (attached) {
+      try {
+        await chrome.debugger.detach(debuggee);
+      } catch {
+        // Already detached (e.g. the tab closed mid-call).
+      }
+    }
+  }
+  return { selector, files };
+}
+
 // Tries a React-variant action. Returns the result tagged engine:"react", or
 // null when the caller should fall back to DOM events. A disabled control is a
 // real answer, not a reason to fall back.
@@ -1137,6 +1178,11 @@ async function handleCommand(message) {
       return scrollTrusted(tab, params);
     }
 
+    case "page.setFiles": {
+      const tab = await tabById(params.tabId);
+      return setFiles(tab, params);
+    }
+
     case "page.annotate": {
       const tab = await tabById(params.tabId);
       const enabled = params.enabled !== false;
@@ -1497,7 +1543,7 @@ async function readConsole(tab, params) {
 const PLUGIN_COMMANDS = new Set([
   "page.snapshot", "page.text", "page.options", "page.click", "page.type", "page.press",
   "page.scroll", "page.scrollTrusted", "page.status", "page.annotate", "react.call", "angular.call", "page.images",
-  "page.console",
+  "page.console", "page.setFiles",
 ]);
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

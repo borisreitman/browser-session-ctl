@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 27;
+  const VERSION = 28;
   if (globalThis.__bscVersion === VERSION) return;
   if (typeof globalThis.__bscDetach === "function") globalThis.__bscDetach();
 
@@ -1093,6 +1093,10 @@
     // Returns { x, y, scroller, before, after, moved }. Note: chat-style panes can
     // use a negative scrollTop (0 is the newest end), so read `moved`, not the sign.
     scrollTrusted: (opts = {}) => bscCommand("page.scrollTrusted", opts),
+    // Put local files into an <input type="file">, as `browser-session-ctl upload` does.
+    // Paths must be absolute. Async. Briefly attaches the debugger.
+    //   await bsc.setFiles({ selector: "input[type=file]", files: ["/path/to/file"] })
+    setFiles: (opts = {}) => bscCommand("page.setFiles", opts),
     // What this tab has logged to the console (see `browser-session-ctl console`), kept across
     // navigations. Async.
     //   const r = await bsc.console({ level: "error,warn", grep: "gtag", since: 40, limit: 50 })

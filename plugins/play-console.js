@@ -1,4 +1,5 @@
-// Built-in plugin: get around Google Play Console (play.google.com/console).
+// Built-in plugin: get around Google Play Console (play.google.com/console)
+// and prepare a draft release.
 //
 //   browser-session-ctl --profile <name> plugin.play-console status
 //   browser-session-ctl --profile <name> plugin.play-console apps
@@ -7,10 +8,18 @@
 //   browser-session-ctl --profile <name> plugin.play-console go "Testing > Internal testing"
 //   browser-session-ctl --profile <name> plugin.play-console tab Testers
 //   browser-session-ctl --profile <name> plugin.play-console read
+//   browser-session-ctl --profile <name> plugin.play-console prepare
+//   browser-session-ctl --profile <name> plugin.play-console upload /path/to/app-release.aab
+//   browser-session-ctl --profile <name> plugin.play-console release
+//   browser-session-ctl --profile <name> plugin.play-console next
+//   browser-session-ctl --profile <name> plugin.play-console save
 //
 // Play Console is AngularDart, like Google Ads, so this drives plain DOM events
-// (bsc.fireClick). It navigates only: it clicks console links, tabs and the app
-// switcher, and never presses Save, Create, Delete or any other action button.
+// (bsc.fireClick). To get around, it clicks console links, tabs and the app
+// switcher. It changes things only on a release: `prepare` presses "Create new
+// release" (or "Edit release"), `upload`, `name` and `notes` fill the form,
+// `save` presses "Save as draft" and `next` presses "Next" to reach the preview.
+// It never confirms a rollout, publishes, discards or deletes.
 //
 // Two things shape the code:
 //   * bsc.angular.whenStable() never reports stable here, so settle() waits for
@@ -57,7 +66,7 @@ class Plugin {
   help() {
     return {
       namespace: "play-console",
-      note: "Navigation and reading only: clicks console links, tabs and the app switcher, never Save/Create/Delete. The tab must already be signed in to Play Console.",
+      note: "Navigates, reads and prepares draft releases. Only prepare, upload, name, notes, next and save change anything; it never confirms a rollout, publishes, discards or deletes. The tab must already be signed in to Play Console.",
       methods: {
         help: "Show this message.",
         status: "status — the current page, developer account, app, sidebar section, tabs and any open dialog.",
@@ -70,6 +79,13 @@ class Plugin {
         read: "read — the current page's headings, tabs, tables, links and text.",
         follow: "follow <text> — open the console link whose label, slug or table row matches <text>, e.g. follow example_product.",
         back: "back — browser back, then wait for the page.",
+        prepare: 'prepare — on a track page, open the release form: presses "Create new release" (this starts a draft) or "Edit release".',
+        upload: "upload <absolute path.aab> — on the release form, add an app bundle. Returns once the upload starts; poll `release` until busy is false. An uploaded version code cannot be used again.",
+        release: "release — the release form: bundles added, upload progress, release name and notes, and which buttons are enabled.",
+        name: "name <text> — set the release name.",
+        notes: "notes <text|@file:path> — set the release notes. Text without language tags such as <en-US> goes in <en-US>.",
+        next: 'next — once the upload has finished and the bundle is listed, press "Next" and read the "Preview and confirm" step. While the upload is running it returns waiting: true; run it again. Stops there.',
+        save: 'save — press "Save as draft". Does not send the release to testers or users.',
       },
     };
   }
@@ -448,8 +464,8 @@ class Plugin {
 
   // ---- reading -------------------------------------------------------------
 
-  tables() {
-    return [...this.outlet().querySelectorAll('[role="grid"], table')].map((table) => {
+  tables(root = this.outlet()) {
+    return [...root.querySelectorAll('[role="grid"], table')].map((table) => {
       const columns = [...table.querySelectorAll('[role="columnheader"], th')].map((c) => this.label(c));
       const rows = [...table.querySelectorAll('[role="row"], tr')]
         .filter((r) => !r.querySelector('[role="columnheader"], th'))
@@ -516,5 +532,170 @@ class Plugin {
     }
     if (hit.length > 1) throw new Error(`"${want}" matches several links: ${hit.map((l) => `${l.text} [${l.page}]`).join("; ")}`);
     return this.summary(await this.visit(hit[0].el));
+  }
+
+  // ---- preparing a release -------------------------------------------------
+
+  // A button (or a link drawn as one) on the page, by its exact label.
+  button(text) {
+    return [...this.outlet().querySelectorAll("button, a[href]")].find(
+      (b) => bsc.isDisplayed(b) && this.label(b).toLowerCase() === text.toLowerCase()
+    );
+  }
+
+  enabled(button) {
+    return Boolean(button) && !button.disabled && button.getAttribute("aria-disabled") !== "true";
+  }
+
+  nameField() {
+    return this.outlet().querySelector('[debug-id="version-form-row"] input');
+  }
+
+  notesField() {
+    return this.outlet().querySelector('[debug-id="whats-new-form-row"] textarea, material-input[debug-id="whats-new"] textarea');
+  }
+
+  requireReleaseForm() {
+    this.requireConsole();
+    if (!/\/releases\/\d+\/prepare$/.test(this.parsePath().page) || !this.nameField()) {
+      throw new Error("This is not a release form. Open a track (e.g. go internal testing) and run prepare.");
+    }
+  }
+
+  releaseState() {
+    const outlet = this.outlet();
+    const uploader = outlet.querySelector("artifact-uploader");
+    const added = outlet.querySelector('[debug-id="added-artifacts-table"]');
+    const busy = Boolean(
+      uploader && [...uploader.querySelectorAll("material-progress, material-spinner")].some((e) => bsc.isDisplayed(e))
+    );
+    const out = {
+      page: this.parsePath().page,
+      busy,
+      // The upload box's own words: progress, processing or what went wrong.
+      uploader: uploader ? this.label(uploader).slice(0, 500) : null,
+      bundles: added && bsc.isDisplayed(added) ? this.tables(added).flatMap((t) => t.rows) : [],
+      name: this.nameField()?.value ?? null,
+      notes: this.notesField()?.value ?? null,
+      canSave: this.enabled(this.button("Save as draft")),
+      canContinue: this.enabled(this.button("Next")),
+    };
+    const dialog = this.openDialog();
+    if (dialog) out.dialog = dialog;
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
+  }
+
+  async release() {
+    this.requireReleaseForm();
+    return this.releaseState();
+  }
+
+  async prepare() {
+    this.requireConsole();
+    this.begin();
+    if (!/\/releases\/\d+\/prepare$/.test(this.parsePath().page)) {
+      // With a saved draft, "Create new release" is there but disabled.
+      const find = () => this.button("Edit release") || this.button("Create new release");
+      const button = await this.until(find, 5000);
+      if (!button) throw new Error('No "Create new release" or "Edit release" button here. Open a track first, e.g. go internal testing.');
+      if (!this.enabled(button)) throw new Error(`"${this.label(button)}" is disabled on this page.`);
+      bsc.fireClick(button);
+    }
+    const arrived = await this.until(() => /\/releases\/\d+\/prepare$/.test(this.parsePath().page) && this.nameField(), 15000);
+    if (!arrived) throw new Error(`The release form did not open (now at ${location.pathname}).`);
+    await this.settle(6000);
+    return this.releaseState();
+  }
+
+  async upload(...parts) {
+    this.requireReleaseForm();
+    this.begin();
+    const file = parts.join(" ").trim();
+    if (!/\.aab$/i.test(file)) throw new Error("usage: upload <absolute path.aab>");
+    const selector = 'artifact-uploader input[type="file"][accept=".aab"]';
+    const before = this.releaseState().uploader;
+    await bsc.setFiles({ selector, files: [file] });
+    const started = await this.until(() => {
+      const now = this.releaseState();
+      return now.busy || now.uploader !== before;
+    }, 10000);
+    const state = this.releaseState();
+    if (!started) state.note = "The file was handed to the page, but the upload box has not changed. Run release again before retrying.";
+    return state;
+  }
+
+  async fillField(field, text) {
+    bsc.fill(field, text, { typing: true, change: true });
+    field.dispatchEvent(new FocusEvent("blur"));
+    await this.sleep(500);
+    if (field.value !== text) throw new Error(`The field did not keep the text; it now reads "${field.value}".`);
+    return this.releaseState();
+  }
+
+  async name(...parts) {
+    this.requireReleaseForm();
+    this.begin();
+    const text = bsc.clean(parts.join(" "));
+    if (!text) throw new Error("usage: name <text>");
+    return this.fillField(this.nameField(), text);
+  }
+
+  async notes(...parts) {
+    this.requireReleaseForm();
+    this.begin();
+    let text = parts.join(" ").trim();
+    if (!text) throw new Error("usage: notes <text|@file:path>");
+    const field = this.notesField();
+    if (!field) throw new Error("No release notes field on this page.");
+    if (!/<[a-z]{2,3}(-[A-Za-z0-9]+)?>/.test(text)) text = `<en-US>\n${text}\n</en-US>`;
+    return this.fillField(field, text);
+  }
+
+  async next() {
+    this.requireReleaseForm();
+    this.begin();
+    // Accepted means: nothing uploading, a bundle listed and "Next" enabled.
+    const ready = await this.until(() => {
+      const s = this.releaseState();
+      return !s.busy && s.bundles.length && s.canContinue;
+    }, 12000);
+    if (!ready) {
+      const state = this.releaseState();
+      if (state.busy) return { pressed: false, waiting: true, ...state };
+      throw new Error(
+        `Not pressing Next: ${state.bundles.length ? '"Next" is disabled' : "no app bundle is listed"}. The upload box says: ${state.uploader}`
+      );
+    }
+    const form = location.pathname;
+    bsc.fireClick(this.button("Next"));
+    const moved = await this.until(() => location.pathname !== form || this.openDialog(), 10000);
+    let settled = await this.settle(6000);
+    // Errors and warnings are collapsed: open them so the text includes them.
+    const more = this.outlet().querySelector('button[aria-label="Show more validation details"]');
+    if (more) {
+      bsc.fireClick(more);
+      settled = await this.settle(4000);
+    }
+    return {
+      pressed: true,
+      moved: Boolean(moved) && location.pathname !== form,
+      ...this.summary(settled),
+      text: this.pageText().slice(0, 5000),
+    };
+  }
+
+  async save() {
+    this.requireReleaseForm();
+    this.begin();
+    if (this.releaseState().busy) throw new Error("An upload is still in progress. Wait until release shows busy: false.");
+    const button = this.button("Save as draft");
+    if (!button) throw new Error('No "Save as draft" button on this page.');
+    if (!this.enabled(button)) throw new Error('"Save as draft" is disabled: there may be nothing new to save.');
+    bsc.fireClick(button);
+    // The button goes back to disabled once the console has the changes.
+    const saved = await this.until(() => !this.enabled(this.button("Save as draft")) || this.openDialog(), 15000);
+    await this.settle(5000);
+    return { saved: Boolean(saved) && !this.openDialog(), ...this.releaseState() };
   }
 }
