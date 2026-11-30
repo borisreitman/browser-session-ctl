@@ -12,6 +12,7 @@
 //   browser-session-ctl --profile <name> plugin.play-console upload /path/to/app-release.aab
 //   browser-session-ctl --profile <name> plugin.play-console release
 //   browser-session-ctl --profile <name> plugin.play-console next
+//   browser-session-ctl --profile <name> plugin.play-console stats
 //   browser-session-ctl --profile <name> plugin.play-console save
 //
 // Play Console is AngularDart, like Google Ads, so this drives plain DOM events
@@ -85,6 +86,7 @@ class Plugin {
         name: "name <text> — set the release name.",
         notes: "notes <text|@file:path> — set the release notes. Text without language tags such as <en-US> goes in <en-US>.",
         next: 'next — once the upload has finished and the bundle is listed, press "Next" and read the "Preview and confirm" step. While the upload is running it returns waiting: true; run it again. Stops there.',
+        stats: "stats — on Preview and confirm: new and left-out bundles, supported devices by form factor, download size and time, errors and warnings, release notes. Reads only, apart from opening the collapsed messages.",
         save: 'save — press "Save as draft". Does not send the release to testers or users.',
       },
     };
@@ -697,5 +699,83 @@ class Plugin {
     const saved = await this.until(() => !this.enabled(this.button("Save as draft")) || this.openDialog(), 15000);
     await this.settle(5000);
     return { saved: Boolean(saved) && !this.openDialog(), ...this.releaseState() };
+  }
+
+  // ---- the preview of a release --------------------------------------------
+
+  // An element by its debug-id on the page.
+  part(id) {
+    return this.outlet().querySelector(`[debug-id="${id}"]`);
+  }
+
+  // A table's rows as objects keyed by column. Rows carry extra cells for row
+  // actions (empty, or "Details"), which are left out.
+  records(root) {
+    if (!root) return [];
+    return this.tables(root).flatMap(({ columns, rows }) => {
+      const names = columns.filter(Boolean);
+      return rows
+        .map((cells) => cells.filter((c) => c && c !== "Details"))
+        .filter((cells) => cells.length === names.length)
+        .map((cells) => Object.fromEntries(names.map((name, i) => [name, cells[i]])));
+    });
+  }
+
+  // The "Release delivery" cards. The change is quoted as shown: the page marks
+  // its direction, if at all, only with an icon.
+  scorecards() {
+    return [...this.outlet().querySelectorAll("console-scorecard")]
+      .filter((card) => bsc.isDisplayed(card))
+      .map((card) => {
+        const comparison = card.querySelector('[id^="console-scorecard-description"]');
+        const compared = this.label(comparison);
+        return {
+          label: this.label(card.querySelector('[debug-id="label-tooltip"] [role="button"]')),
+          value: this.label(card.querySelector('[aria-describedby^="console-scorecard-label"]')) || null,
+          ...(compared ? { change: this.label(comparison.previousElementSibling) || null, comparedWith: compared } : {}),
+        };
+      });
+  }
+
+  validations() {
+    return [...this.outlet().querySelectorAll("single-validation")].map((v) => ({
+      level: this.label(v.querySelector('[debug-id="validation-header"]')),
+      message: this.label(v.querySelector('[debug-id="validation-description"]')),
+    }));
+  }
+
+  async stats() {
+    this.requireConsole();
+    this.begin();
+    if (!/\/releases\/\d+\/review$/.test(this.parsePath().page)) {
+      throw new Error('This is not the "Preview and confirm" step. On the release form, run next.');
+    }
+    await this.until(() => this.part("added-artifacts-table"), 8000);
+    const settled = await this.settle(6000);
+    // Messages are not all in the page until their section is opened.
+    const closed = [...this.outlet().querySelectorAll('button[aria-label="Show more validation details"]')];
+    for (const button of closed) bsc.fireClick(button);
+    if (closed.length) await this.settle(4000);
+
+    const notes = this.part("whats-new-section")?.querySelector("whats-new-expandable");
+    const publish = this.part("main-button");
+    const out = {
+      page: this.parsePath().page,
+      release: this.label(this.outlet().querySelector('[debug-id="header-text"]')),
+      newBundles: this.records(this.part("added-artifacts-table")),
+      keptBundles: this.records(this.part("retained-artifacts-table")),
+      leftOutBundles: this.records(this.part("deactivated-artifacts-table")),
+      devices: this.records(this.part("supported-device-changes-section")),
+      delivery: this.scorecards(),
+      messages: this.validations(),
+      // null: the page shows its "no release notes" placeholder.
+      notes: !notes || notes.querySelector("empty-state") ? null : this.label(notes),
+      publishButton: publish ? { label: this.label(publish), enabled: this.enabled(publish) } : null,
+    };
+    if (settled === false) out.settled = false;
+    const dialog = this.openDialog();
+    if (dialog) out.dialog = dialog;
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
   }
 }

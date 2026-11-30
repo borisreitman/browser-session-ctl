@@ -43,6 +43,7 @@ browser-session-ctl --profile <name> plugin.play-console release                
 browser-session-ctl --profile <name> plugin.play-console name "<release name>"    # optional
 browser-session-ctl --profile <name> plugin.play-console notes "@file:$PWD/notes.txt"   # optional
 browser-session-ctl --profile <name> plugin.play-console next                     # preview, errors, warnings
+browser-session-ctl --profile <name> plugin.play-console stats                    # the preview as data
 ```
 
 | Method | What it presses or changes |
@@ -51,6 +52,7 @@ browser-session-ctl --profile <name> plugin.play-console next                   
 | `upload` | gives the file to the form's app bundle input; the console starts sending it at once |
 | `name`, `notes` | the release name and release notes fields |
 | `release` | nothing: reports bundles, upload progress, fields and buttons |
+| `stats` | opens the collapsed messages, then reports the preview step |
 | `next` | **Next**, once nothing is uploading, a bundle is listed and the button is enabled |
 | `save` | **Save as draft** |
 
@@ -59,6 +61,21 @@ browser-session-ctl --profile <name> plugin.play-console next                   
 - Uploading and processing can take longer than a command may run. `upload` returns once it has started. `next` waits a few seconds, then returns `waiting: true` if the upload is still running: run it again. Do not leave the page while the file is being sent.
 - The release name is filled in by the console once the bundle is processed.
 - `next` stops at **Preview and confirm** and returns that page's text, errors and warnings included. The button that publishes is left to a person.
+
+### Release stats
+
+On **Preview and confirm**, `stats` returns:
+
+| Field | Content |
+| --- | --- |
+| `newBundles`, `keptBundles`, `leftOutBundles` | version, API levels, target SDK, screen layouts, ABIs, required features |
+| `devices` | per form factor: devices supported by the last release, no longer supported, newly supported, total |
+| `delivery` | size for new installs, time to download, size for updates, with the change shown |
+| `messages` | errors, warnings and messages |
+| `notes` | release notes, `null` when there are none |
+| `publishButton` | its label and whether it is enabled; it is not pressed |
+
+"Last release" and "previous release" are the console's own comparison on this page. A change is quoted without a sign, since the page marks direction, if at all, with an icon.
 
 ## Hidden tabs
 
