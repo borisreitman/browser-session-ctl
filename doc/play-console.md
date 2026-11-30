@@ -1,6 +1,6 @@
 # Google Play Console
 
-`plugins/play-console.js` gets around **play.google.com/console**: switch apps, open any sidebar or account page, select tabs and read what is there. It also prepares a release and, as a separate step, publishes it. The only dialog it answers is the confirmation for publishing, and it never discards or deletes.
+`plugins/play-console.js` gets around **play.google.com/console**: switch apps, open any sidebar or account page, select tabs and read what is there. It shows who can test a build, prepares a release and, as a separate step, publishes it. The only dialog it answers is the confirmation for publishing, and it never discards or deletes.
 
 The tab must already be signed in to Play Console.
 
@@ -32,6 +32,34 @@ To start from a tab that is not on the console, use `open https://play.google.co
 `go` accepts a sidebar label (`Internal testing`), a breadcrumb or its end (`Testing > Internal testing`), a page slug (`tracks/internal-testing`) or an account page name (`license testing`, `order management`, `tester groups`). A name that matches several pages (`Overview`) is refused with the candidates listed.
 
 App pages belong to the app shown in the sidebar, also when you are on an account page.
+
+## Builds and testers
+
+```bash
+browser-session-ctl --profile <name> plugin.play-console builds                          # which track has which version code
+browser-session-ctl --profile <name> plugin.play-console testers <version code>          # who can test that build
+browser-session-ctl --profile <name> plugin.play-console testers <version code> --members
+browser-session-ctl --profile <name> plugin.play-console testers                         # the track page you are on
+browser-session-ctl --profile <name> plugin.play-console members <email list name>       # on a Testers tab
+```
+
+These read the app shown in the sidebar and change nothing.
+
+| Method | Returns |
+| --- | --- |
+| `builds` | from **Latest releases and bundles**: each track's latest release (version code, status, last update, install base) and the latest app bundles |
+| `testers <version code>` | the bundle, and every track whose latest release is that version code, each with who can test it |
+| `testers` | the same for the open track page |
+| `members` | the addresses in one email list |
+
+For a testing track, who can test is: `choices` (email lists or Google Groups; unlimited or a limited number), `emailLists` (name, user count, and whether the track has it selected), `googleGroups` and the join `links`. With `--members`, each selected list also has its addresses. **Production** has no tester list.
+
+- **Who has joined is not shown.** The console lists who may test, not who has opted in.
+- **Only the latest release of a track counts.** A replaced build returns no tracks. So does a release whose **Latest version** is another of its version codes. `bundle` is `null` for a build too old for the latest bundles table.
+- `members` opens the list's edit panel, reads it and presses **Close**. It types and saves nothing. It refuses if a panel is already open.
+- All of a command's steps share 25s. A track or list there was no time for says so in its `note`.
+- The limit of a **Limited number** test is not read. Google Groups addresses have not been tried against a track that uses them.
+- Output holds testers' email addresses.
 
 ## Preparing a release
 

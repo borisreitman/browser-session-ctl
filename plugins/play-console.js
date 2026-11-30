@@ -8,6 +8,9 @@
 //   browser-session-ctl --profile <name> plugin.play-console go "Testing > Internal testing"
 //   browser-session-ctl --profile <name> plugin.play-console tab Testers
 //   browser-session-ctl --profile <name> plugin.play-console read
+//   browser-session-ctl --profile <name> plugin.play-console builds
+//   browser-session-ctl --profile <name> plugin.play-console testers <version code> --members
+//   browser-session-ctl --profile <name> plugin.play-console members <email list name>
 //   browser-session-ctl --profile <name> plugin.play-console prepare
 //   browser-session-ctl --profile <name> plugin.play-console upload /path/to/app-release.aab
 //   browser-session-ctl --profile <name> plugin.play-console release
@@ -23,7 +26,8 @@
 // `save` presses "Save as draft" and `next` presses "Next" to reach the preview.
 // Only `publish`, run on its own with the version code that was reviewed, presses
 // "Save and publish", there and in the confirmation that follows. No other dialog
-// is answered, and nothing discards or deletes.
+// is answered, and nothing discards or deletes. `members` opens an email list's
+// edit panel, reads it and closes it without saving.
 //
 // Two things shape the code:
 //   * bsc.angular.whenStable() never reports stable here, so settle() waits for
@@ -83,6 +87,9 @@ class Plugin {
         read: "read — the current page's headings, tabs, tables, links and text.",
         follow: "follow <text> — open the console link whose label, slug or table row matches <text>, e.g. follow example_product.",
         back: "back — browser back, then wait for the page.",
+        builds: "builds — Latest releases and bundles: each track's latest release and version code, and the latest app bundles.",
+        testers: "testers [<version code>] [--members] — who can test: the email lists (selected or not), Google Groups and join links. With a version code, for every track whose latest release is that build; without, for the track page you are on. --members also reads the addresses of the selected lists.",
+        members: "members <list name> — the addresses in an email list. Run on a track's Testers tab (testers leaves you there).",
         prepare: 'prepare — on a track page, open the release form: presses "Create new release" (this starts a draft) or "Edit release".',
         upload: "upload <absolute path.aab> — on the release form, add an app bundle. Returns once the upload starts; poll `release` until busy is false. An uploaded version code cannot be used again.",
         release: "release — the release form: bundles added, upload progress, release name and notes, and which buttons are enabled.",
@@ -538,6 +545,245 @@ class Plugin {
     }
     if (hit.length > 1) throw new Error(`"${want}" matches several links: ${hit.map((l) => `${l.text} [${l.page}]`).join("; ")}`);
     return this.summary(await this.visit(hit[0].el));
+  }
+
+  // ---- builds and testers --------------------------------------------------
+
+  // A table's rows as objects keyed by column, each with the console page its
+  // first link leads to. Cells line up with the headers; row actions trail.
+  linkedRows(table) {
+    const columns = [...table.querySelectorAll('[role="columnheader"], th')].map((c) => this.label(c));
+    return [...table.querySelectorAll('[role="row"], tr')]
+      .filter((r) => !r.querySelector('[role="columnheader"], th'))
+      .map((row) => {
+        const cells = [...row.children].map((c) => this.label(c));
+        const link = row.querySelector("a[href]");
+        return {
+          values: Object.fromEntries(columns.map((name, i) => [name, cells[i] ?? ""]).filter(([name]) => name)),
+          link,
+          page: link ? this.parsePath(link.getAttribute("href"))?.page ?? null : null,
+        };
+      })
+      .filter((r) => Object.values(r.values).some(Boolean));
+  }
+
+  tableWith(...columns) {
+    return [...this.outlet().querySelectorAll('[role="grid"], table')].find((t) => {
+      const names = [...t.querySelectorAll('[role="columnheader"], th')].map((c) => this.label(c));
+      return columns.every((c) => names.includes(c));
+    });
+  }
+
+  async readOverview() {
+    if (this.parsePath().page !== "releases/overview") await this.goTo("releases/overview");
+    const find = () => {
+      const table = this.tableWith("Track", "Latest version");
+      return table && this.linkedRows(table).length ? table : null;
+    };
+    const table = await this.until(find, 8000);
+    if (!table) {
+      const hidden = document.visibilityState === "hidden" ? ` ${HIDDEN_WARNING}` : "";
+      throw new Error(`The table of latest releases did not appear.${hidden}`);
+    }
+    await this.settle(4000);
+    const releases = this.linkedRows(find()).map(({ values: v, page, link }) => ({
+      release: v.Release,
+      versionCode: /^\d+$/.test(v["Latest version"]) ? v["Latest version"] : null,
+      track: v.Track,
+      status: v["Release status"],
+      updated: v["Last updated"],
+      installBase: v["Install base"],
+      page,
+      link,
+    }));
+    const bundleTable = this.tableWith("Version code", "Version name");
+    const bundles = (bundleTable ? this.linkedRows(bundleTable) : []).map(({ values: v }) => ({
+      versionCode: v["Version code"],
+      versionName: v["Version name"],
+      uploaded: v.Uploaded,
+      installBase: v["Install base"],
+      status: v["Release status"],
+    }));
+    return { releases, bundles };
+  }
+
+  publicRelease({ link, ...release }) {
+    return release;
+  }
+
+  async builds() {
+    this.requireConsole();
+    this.begin();
+    const { releases, bundles } = await this.readOverview();
+    const out = { sidebarApp: this.sidebarApp(), releases: releases.map((r) => this.publicRelease(r)), bundles };
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
+  }
+
+  emailListRows() {
+    return [...this.outlet().querySelectorAll('[role="row"]')]
+      .map((row) => {
+        const name = this.label(row.querySelector('[essfield="listName"][role="gridcell"]'));
+        const users = this.label(row.querySelector('[essfield="numberOfUsers"][role="gridcell"]'));
+        const box = row.querySelector('[role="checkbox"]');
+        return name ? { name, users: Number(users.replace(/\D/g, "")), selected: box?.getAttribute("aria-checked") === "true" } : null;
+      })
+      .filter(Boolean);
+  }
+
+  // The Testers tab of the track page that is open.
+  async readTesters() {
+    const tab = await this.until(() => this.tabEls().find((t) => this.label(t) === "Testers"), 5000);
+    if (!tab) throw new Error('No "Testers" tab here. Open a testing track first, e.g. go internal testing.');
+    if (tab.getAttribute("aria-selected") !== "true") bsc.fireClick(tab);
+    // Every kind of track has a join link or a choice of who can test.
+    const ready = () =>
+      tab.getAttribute("aria-selected") === "true" &&
+      (this.emailListRows().length || this.outlet().querySelector('material-radio, button[aria-label^="Copy link: "]'));
+    const shown = await this.until(ready, 8000);
+    await this.settle(5000);
+    if (!shown) {
+      const hidden = document.visibilityState === "hidden" ? ` ${HIDDEN_WARNING}` : "";
+      throw new Error(`The Testers tab did not show its content.${hidden}`);
+    }
+    const choices = [...this.outlet().querySelectorAll("material-radio")]
+      .filter((r) => bsc.isDisplayed(r))
+      .map((r) => {
+        const input = r.querySelector('input[type="radio"]');
+        return { label: this.label(r), selected: Boolean(input?.checked) || input?.getAttribute("aria-checked") === "true" };
+      });
+    const groups = this.outlet().querySelector("google-group-picker");
+    const links = [...this.outlet().querySelectorAll('button[aria-label^="Copy link: "]')].map((b) => ({
+      label: this.label(b.closest("console-form-row")?.querySelector('[debug-id="form-row-title-text"]')) || null,
+      url: b.getAttribute("aria-label").slice("Copy link: ".length),
+    }));
+    const out = {
+      trackPage: this.parsePath().page,
+      ...(choices.length ? { choices } : {}),
+      emailLists: this.emailListRows(),
+      ...(groups && bsc.isDisplayed(groups)
+        ? { googleGroups: [...groups.querySelectorAll("material-chip")].map((c) => this.label(c)) }
+        : {}),
+      links,
+    };
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
+  }
+
+  // The side panel that shows one email list.
+  listPanel() {
+    const body = document.querySelector('email-list[debug-id="update-email-list-component"]');
+    return body && bsc.isDisplayed(body) ? body.closest('[role="dialog"]') : null;
+  }
+
+  // Open an email list's panel, read the addresses and close it. Nothing in the
+  // panel is typed into or pressed except "Close".
+  async readList(name) {
+    if (this.listPanel()) throw new Error("An email list panel is already open. Close it in the browser first.");
+    const want = `edit email list ${name}`.toLowerCase();
+    const find = () =>
+      [...this.outlet().querySelectorAll("button[aria-label]")].find(
+        (b) => b.getAttribute("aria-label").toLowerCase() === want
+      );
+    const button = await this.until(find, 5000);
+    if (!button) {
+      const names = this.emailListRows().map((l) => l.name).join(", ");
+      throw new Error(`No email list "${name}" on this page. ${names ? `Lists: ${names}` : "Run testers on a track page first."}`);
+    }
+    const row = this.emailListRows().find((l) => l.name.toLowerCase() === name.toLowerCase());
+    bsc.fireClick(button);
+    const prefix = "Remove email address ";
+    const addresses = () =>
+      [...(this.listPanel()?.querySelectorAll(`button[aria-label^="${prefix}"]`) || [])].map((b) =>
+        b.getAttribute("aria-label").slice(prefix.length)
+      );
+    let last = -1;
+    await this.until(() => {
+      const n = addresses().length;
+      const done = n > 0 && (n === row?.users || n === last);
+      last = n;
+      return done;
+    }, 6000);
+    const members = addresses();
+    const close = this.listPanel()?.querySelector('button[aria-label="Close"]');
+    if (close) bsc.fireClick(close);
+    const closed = await this.until(() => !this.listPanel(), 5000);
+    if (!members.length) throw new Error(`The panel of "${name}" showed no addresses.`);
+    const notes = [];
+    if (row && row.users !== members.length) notes.push(`The table counts ${row.users} users but the panel listed ${members.length}.`);
+    if (!closed) notes.push("The panel did not close. Close it in the browser, without saving.");
+    return { list: row?.name || name, count: members.length, members, ...(notes.length ? { note: notes.join(" ") } : {}) };
+  }
+
+  async members(...parts) {
+    this.requireConsole();
+    this.begin();
+    const name = bsc.clean(parts.join(" "));
+    if (!name) throw new Error("usage: members <email list name>");
+    return this.readList(name);
+  }
+
+  async addMembers(testers) {
+    for (const list of testers.emailLists.filter((l) => l.selected)) {
+      if (this.deadline - Date.now() < 6000) {
+        list.note = `Out of time: run members ${list.name}`;
+        continue;
+      }
+      const { members, note } = await this.readList(list.name);
+      Object.assign(list, { members, ...(note ? { note } : {}) });
+    }
+    return testers;
+  }
+
+  async testers(...parts) {
+    this.requireConsole();
+    this.begin();
+    const withMembers = parts.includes("--members");
+    const rest = parts.filter((p) => p !== "--members");
+    const code = rest[0];
+    if (rest.length > 1 || (code && !/^\d+$/.test(code))) throw new Error("usage: testers [<version code>] [--members]");
+    const joined = "The console lists who may test, not who has joined.";
+    if (!code) {
+      const testers = await this.readTesters();
+      if (withMembers) await this.addMembers(testers);
+      return { sidebarApp: this.sidebarApp(), ...testers, note: joined };
+    }
+
+    const { releases, bundles } = await this.readOverview();
+    const bundle = bundles.find((b) => b.versionCode === code) || null;
+    const serving = releases.filter((r) => r.versionCode === code);
+    const out = { sidebarApp: this.sidebarApp(), versionCode: code, bundle, tracks: [] };
+    if (!serving.length) {
+      out.note = `No track's latest release lists version code ${code}${bundle ? ` (bundle status: ${bundle.status})` : ""}. It may have been replaced, or never released; see the track's release history.`;
+      return out;
+    }
+    for (const wanted of serving) {
+      const { release, track, status, updated, installBase } = wanted;
+      const entry = { track, release, status, updated, installBase };
+      out.tracks.push(entry);
+      if (wanted.track === "Production") {
+        entry.note = "Production has no tester list: it is offered to users in the track's countries.";
+        continue;
+      }
+      if (this.deadline - Date.now() < 10000) {
+        entry.note = "Out of time: open this track and run testers.";
+        continue;
+      }
+      // Overview -> release details -> its track -> Testers.
+      const current = (await this.readOverview()).releases.find((r) => r.page === wanted.page);
+      if (!current?.link) throw new Error(`The release of ${wanted.track} is no longer in the overview.`);
+      await this.visit(current.link);
+      const trackPage = wanted.page.split("/releases/")[0];
+      const back = await this.until(() => this.consoleLinks().find((l) => l.page === trackPage), 6000);
+      if (!back) throw new Error(`The release page has no link to its track (${trackPage}).`);
+      await this.visit(back.el);
+      const testers = await this.readTesters();
+      if (withMembers) await this.addMembers(testers);
+      Object.assign(entry, testers);
+    }
+    out.note = joined;
+    if (document.visibilityState === "hidden") out.warning = HIDDEN_WARNING;
+    return out;
   }
 
   // ---- preparing a release -------------------------------------------------
