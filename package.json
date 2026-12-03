@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Drive your current Chrome session from the shell",
-  "license": "GPL-3.0-or-later",
+  "license": "MIT",
   "bin": {
     "browser-session-ctl": "./sidecar/cli.mjs"
   },

@@ -14,9 +14,9 @@ The extension asks for access to all websites because the agent has to work on a
 
 ## License
 
-This project is **[GNU GPL v3](LICENSE) or later**.
+[MIT](LICENSE).
 
-It can read and act on whatever is in the Chrome profile where you install it. The GPL keeps distributed changes open, so you can always inspect the code that sees those tabs. The extension is shipped as plain JavaScript — do not minify or obfuscate it.
+It can read and act on whatever is in the Chrome profile where you install it. The extension is shipped as plain JavaScript, so you can inspect the code that sees those tabs.
 
 ## 1. Start the sidecar
 
