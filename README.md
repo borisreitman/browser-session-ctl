@@ -287,6 +287,7 @@ This repo ships these in `plugins/` (auto runtime-loaded on first use, inject-lo
 - **upwork-messages** — read and search Upwork Messages: list rooms, load a whole conversation (older history included), export every room, and find text across them. Read-only. Writeup: [doc/upwork-messages.md](doc/upwork-messages.md).
 - **facebook** — list a post's photos and walk its photo viewer to collect every full-size image (including ones hidden behind "+N"); pair with `images --url … --save` to download. Videos are skipped. Read-only. Writeup: [doc/facebook.md](doc/facebook.md).
 - **meetup** — read the member rows a Meetup group page shows: name, profile link, role, join date and last visit. The paid full list is not bypassed. Read-only. Writeup: [doc/meetup.md](doc/meetup.md).
+- **slack** — Slack web client: list DMs, tell apart people with the same display name, read a conversation, draft and send a direct message (refusing slash commands and ambiguous recipients). Writeup: [doc/slack.md](doc/slack.md).
 
 ```bash
 browser-session-ctl plugin.<namespace> <method> [args...]
