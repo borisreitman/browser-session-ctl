@@ -18,7 +18,8 @@ class Plugin extends globalThis.__bscPluginExports.bbpress {
     const h = super.help();
     const methods = {
       ...h.methods,
-      post: "post <threadUrl> <paragraph> [<paragraph> …] [--dry-run] — publish a reply in that thread, from any hbletter.com tab. --dry-run shows what would be sent.",
+      post: "post <threadUrl> <paragraph> [<paragraph> …] [--html] [--dry-run] — publish a reply in that thread, from any hbletter.com tab. --html sends each argument as markup, unescaped and unwrapped (the server still filters it). --dry-run shows what would be sent.",
+      edit: "edit <editUrl> <paragraph> [<paragraph> …] [--html] [--dry-run] — replace a post's text without opening it, with no edit log. --html as in post.",
       compose: "compose <paragraph> [<paragraph> …] — replace the text in this page's reply or edit form, one paragraph per argument. Does not submit.",
       editor: "editor — what the form holds now: {mode, paragraphs, html, textarea}.",
       editLink: "editLink <postId> — the edit page URL of a post shown here (nav to it, then compose or submit).",
@@ -83,8 +84,9 @@ class Plugin extends globalThis.__bscPluginExports.bbpress {
   // (a plugin does not survive one) and the current tab is left as it is.
   async post(threadUrl, ...args) {
     const dryRun = args.includes("--dry-run");
-    const paragraphs = args.filter((a) => a !== "--dry-run");
-    if (!threadUrl || !paragraphs.length) throw new Error("usage: post <threadUrl> <paragraph> [<paragraph> …] [--dry-run]");
+    const raw = args.includes("--html");
+    const paragraphs = args.filter((a) => a !== "--dry-run" && a !== "--html");
+    if (!threadUrl || !paragraphs.length) throw new Error("usage: post <threadUrl> <paragraph> [<paragraph> …] [--html] [--dry-run]");
     const url = new URL(threadUrl, location.href);
     if (url.origin !== location.origin || !url.pathname.startsWith("/forums/topic/")) {
       throw new Error(`not a thread on ${location.origin}: ${url.href}`);
@@ -98,7 +100,7 @@ class Plugin extends globalThis.__bscPluginExports.bbpress {
       throw new Error("no reply form (signed out, or the thread is closed)");
     }
     const data = new URLSearchParams(new FormData(form));
-    data.set("bbp_reply_content", this.paragraphsHtml(paragraphs));
+    data.set("bbp_reply_content", raw ? paragraphs.join("\n") : this.paragraphsHtml(paragraphs));
     data.set("bbp_reply_submit", "");
     if (dryRun) {
       return { dryRun: true, url: url.href, topicId: data.get("bbp_topic_id"), title: data.get("bbp_reply_title"), content: data.get("bbp_reply_content") };
@@ -113,6 +115,39 @@ class Plugin extends globalThis.__bscPluginExports.bbpress {
     // A held or spam-filtered reply comes back without error and without a post.
     if (!id) throw new Error(`sent, but no new post seen at ${res.url}; check the thread before retrying`);
     return { posted: true, id, url: res.url };
+  }
+
+  // Sends a post's own edit form with fetch, like post. The keep-a-log box is
+  // left out of the request, which is what unticking it does.
+  async edit(editUrl, ...args) {
+    const dryRun = args.includes("--dry-run");
+    const raw = args.includes("--html");
+    const paragraphs = args.filter((a) => a !== "--dry-run" && a !== "--html");
+    if (!editUrl || !paragraphs.length) throw new Error("usage: edit <editUrl> <paragraph> [<paragraph> …] [--html] [--dry-run]");
+    const url = new URL(editUrl, location.href);
+    if (url.origin !== location.origin || !/^\/forums\/(reply|topic)\/[^/]+\/edit\/?$/.test(url.pathname)) {
+      throw new Error(`not an edit page on ${location.origin}: ${url.href}`);
+    }
+    const load = await fetch(url.href, { credentials: "include" });
+    if (!load.ok) throw new Error(`edit page answered ${load.status}`);
+    const doc = new DOMParser().parseFromString(await load.text(), "text/html");
+    const form = doc.querySelector("form#new-post");
+    const action = form && (form.querySelector("#bbp_post_action") || {}).value;
+    const kind = (String(action).match(/^bbp-edit-(reply|topic)$/) || [])[1];
+    if (!kind) throw new Error("no edit form (signed out, or not yours to edit)");
+    const data = new URLSearchParams(new FormData(form));
+    data.delete(`bbp_log_${kind}_edit`);
+    data.set("bbp_reply_content" in Object.fromEntries(data) ? "bbp_reply_content" : "bbp_topic_content",
+      raw ? paragraphs.join("\n") : this.paragraphsHtml(paragraphs));
+    data.set(`bbp_${kind}_submit`, "");
+    if (dryRun) return { dryRun: true, url: url.href, action, fields: [...data.keys()] };
+    const res = await fetch(url.href, { method: "POST", body: data, credentials: "include" });
+    const after = new DOMParser().parseFromString(await res.text(), "text/html");
+    const error = after.querySelector(".bbp-template-notice.error");
+    if (!res.ok || error) throw new Error(`not saved: ${error ? this.clean(error.textContent) : `HTTP ${res.status}`}`);
+    // A saved edit redirects away from the edit page.
+    if (new URL(res.url).pathname === url.pathname) throw new Error("sent, but still on the edit page; check the post");
+    return { edited: true, url: res.url };
   }
 
   // Goes through the editor's own paste handling, so its state and the textarea

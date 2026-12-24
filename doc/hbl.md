@@ -21,7 +21,8 @@ browser-session-ctl --tab <id> plugin.hbl post <threadUrl> "First paragraph." "S
 browser-session-ctl --tab <id> plugin.hbl post <threadUrl> "First paragraph." "Second."
 ```
 
-- `post` replies in any thread, from any hbletter.com tab. `--dry-run` shows what would be sent.
+- `post` replies in any thread, from any hbletter.com tab. `--dry-run` shows what would be sent. With `--html` the arguments are sent as markup, joined by newlines, not escaped or wrapped in `<p>`; the server still filters them (it drops `<p>`, for one). `post` and `edit` have this; `compose` goes through the visual editor.
+- `edit <editUrl> <paragraph> …` replaces a post's text without opening it, and leaves no edit log. It takes `--html` and `--dry-run`.
 - `compose <paragraph> …` replaces the text in this page's reply or edit form; `submit` sends it; `editor` shows what the form holds.
 - To edit: `editLink <postId>` gives the edit page URL; `nav` to it, then `compose` and/or `submit`.
 - On an edit form, `compose` and `submit` untick "Keep a log of this edit".
