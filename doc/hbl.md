@@ -1,6 +1,6 @@
 # hbl plugin
 
-Read a thread on hbletter.com (HBL) as JSON. Read-only. HBL is bbPress with a custom `hbl-post-card` theme, so `plugins/hbl.js` is the [bbpress plugin](bbpress.md) with HBL's selectors; every method is inherited.
+Read a thread on hbletter.com (HBL) as JSON, and post to it. HBL is bbPress with a custom `hbl-post-card` theme, so `plugins/hbl.js` is the [bbpress plugin](bbpress.md) with HBL's selectors; the reading methods are inherited.
 
 Source: `plugins/hbl.js` (`// @requires bbpress`). Point `--tab` at an HBL thread where you are signed in.
 
@@ -11,6 +11,20 @@ browser-session-ctl --tab <id> plugin.hbl status
 ```
 
 Methods and the result shape are those of bbpress (`thread`, `posts`, `status`, `help`), plus `forumId` on every post (from the `bbp-parent-forum-<id>` class).
+
+## Posting
+
+These publish under the signed-in account.
+
+```bash
+browser-session-ctl --tab <id> plugin.hbl post <threadUrl> "First paragraph." "Second." --dry-run
+browser-session-ctl --tab <id> plugin.hbl post <threadUrl> "First paragraph." "Second."
+```
+
+- `post` replies in any thread, from any hbletter.com tab. `--dry-run` shows what would be sent.
+- `compose <paragraph> …` replaces the text in this page's reply or edit form; `submit` sends it; `editor` shows what the form holds.
+- To edit: `editLink <postId>` gives the edit page URL; `nav` to it, then `compose` and/or `submit`.
+- On an edit form, `compose` and `submit` untick "Keep a log of this edit".
 
 ## HBL specifics
 
