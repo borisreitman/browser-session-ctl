@@ -592,6 +592,21 @@ async function tryReact(tab, fn, args) {
 
 const asDom = (result, extra) => ({ ...(result && typeof result === "object" ? result : { result }), engine: "dom", ...extra });
 
+// Content scripts and captureVisibleTab cannot reach data: pages (no host to hold a
+// permission for), so read those through the DevTools Protocol instead.
+async function withDebugger(tab, fn) {
+  const debuggee = { tabId: tab.id };
+  await chrome.debugger.attach(debuggee, "1.3");
+  try {
+    return await fn((method, args) => chrome.debugger.sendCommand(debuggee, method, args));
+  } finally {
+    // Already detached if the tab closed mid-call.
+    await chrome.debugger.detach(debuggee).catch(() => {});
+  }
+}
+
+const isDataUrl = (url) => /^data:/i.test(url || "");
+
 async function tabById(tabId) {
   const tab = tabId == null ? await activeTab() : await getTabOrThrow(tabId);
   if (isRestricted(tab.url)) {
@@ -1067,6 +1082,12 @@ async function handleCommand(message) {
 
     case "page.text": {
       const tab = await tabById(params.tabId);
+      if (isDataUrl(tab.url)) {
+        const { result } = await withDebugger(tab, (send) =>
+          send("Runtime.evaluate", { expression: "document.documentElement.innerText", returnByValue: true })
+        );
+        return { title: tab.title, url: tab.url, text: result.value };
+      }
       return unwrap(await sendToPage(tab, { action: "text" }));
     }
 
@@ -1291,6 +1312,10 @@ async function handleCommand(message) {
 
     case "page.screenshot": {
       let tab = await tabById(params.tabId);
+      if (isDataUrl(tab.url)) {
+        const { data } = await withDebugger(tab, (send) => send("Page.captureScreenshot", { format: "png" }));
+        return { dataUrl: `data:image/png;base64,${data}`, url: tab.url, title: tab.title };
+      }
       if (!tab.active) {
         tab = await chrome.tabs.update(tab.id, { active: true });
       }

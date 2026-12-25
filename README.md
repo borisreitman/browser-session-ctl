@@ -407,6 +407,7 @@ Or `npm run trace-render` to render every `doc/**/*.md`. Each source writes `<na
 ## Limits
 
 - `http://`, `https://`, and `file://` tabs (the last needs **Allow access to file URLs** enabled for the extension, see Tests below). Chrome settings, `chrome://`/`edge://` pages, extension pages, the Web Store, and the PDF viewer are blocked by Chrome.
+- On `data:` tabs only `open`, `nav`, `close`, `text` and `screenshot` are supported; the last two attach `chrome.debugger` for the call.
 - Extension clicks are not OS-level “trusted” input. Most sites work; a few bot-sensitive flows may ignore them.
 - Password field values are redacted in snapshots.
 - `console` records the top frame only, keeps 1000 messages per tab, and cannot recover output logged before it was attached to a tab (see [Console output](#console-output)).
